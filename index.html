@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, maximum-scale=1.0, user-scalable=no">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-<title>EMG Monitor — Apple / Bluefy</title>
+<title>EMG Monitor — Apple / Bluefy (v2)</title>
 <style>
   :root { --bg:#0b1120; --card:#131c31; --border:#24324d; --text:#f1f5f9; --muted:#94a3b8; --accent:#38bdf8; --green:#22c55e; --red:#ef4444; --orange:#f59e0b; --purple:#a855f7; }
   * { box-sizing:border-box; margin:0; padding:0; -webkit-tap-highlight-color:transparent; font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text",sans-serif; }
@@ -97,8 +97,8 @@
         <button data-v="split">Διπλή</button>
       </div>
       <div class="seg" id="winSeg" style="width:140px">
-        <button data-v="100" class="active">100ms</button>
-        <button data-v="200">200ms</button>
+        <button data-v="100">100ms</button>
+        <button data-v="200" class="active">200ms</button>
       </div>
     </div>
   </div>
@@ -114,11 +114,22 @@
 
     <div class="row between">
       <span class="mono">Παράμετρος h = <strong id="hVal">3.0</strong></span>
-      <span class="mono muted">Ελάχ. διάρκεια: <input id="minDurIn" type="number" value="50" min="20" max="200" step="10" style="width:68px;padding:3px 5px"> ms</span>
+      <span class="mono muted">Ton = μ₀+hσ₀ • Toff = μ₀+0.7hσ₀</span>
     </div>
     <input id="hSlider" type="range" min="1" max="15" step="0.5" value="3">
 
-    <div class="row" style="margin-top:6px;gap:14px">
+    <div class="grid2" style="margin-top:6px">
+      <div>
+        <div class="muted">Ελάχ. έναρξη (ms)</div>
+        <input id="minDurIn" type="number" value="50" min="20" max="300" step="10" style="width:100%">
+      </div>
+      <div>
+        <div class="muted">Hold-off λήξης (ms)</div>
+        <input id="minOffIn" type="number" value="300" min="0" max="1000" step="50" style="width:100%">
+      </div>
+    </div>
+
+    <div class="row" style="margin-top:8px;gap:14px">
       <label class="chk"><input type="checkbox" id="chkFlash" checked> Οπτικός παλμός</label>
       <label class="chk"><input type="checkbox" id="chkBeep" checked> Ήχος (iOS)</label>
     </div>
@@ -212,15 +223,28 @@
   let userDisconnect = false, isConnected = false, rxLineBuf = '';
   let demoTimer = null, demoMs = 0, audioCtx = null;
 
-  let yScaleUV = 1500, viewMode = 'overlay', rmsWinMs = 100;
+  // Προεπιλογή 200 ms RMS (πιο ομαλή περιβάλλουσα, και τα δύο RMS σώζονται στο CSV)
+  let yScaleUV = 1500, viewMode = 'overlay', rmsWinMs = 200;
   const WINDOW_MS = 5000;
   let liveBuf = [];
 
   const det = {
-    mu0: 15, sigma0: 3, h: 3.0, tOn: 24, tOff: 21.3, minDur: 50,
+    mu0: 15, sigma0: 3, h: 3.0, tOn: 24, tOff: 21.3,
+    minDur: 50, minOffMs: 300,
     calibrated: false, calibrating: false, calibStart: null, calibVals: [],
-    state: 'idle', startMs: 0, confMs: 0, maxR: 0, sumR: 0, cnt: 0, nextIdx: 1
+    state: 'idle', startMs: 0, confMs: 0,
+    offStartMs: null, dipSumR: 0, dipCnt: 0,
+    maxR: 0, sumR: 0, cnt: 0, nextIdx: 1
   };
+
+  function resetDetState(resetCounter = false) {
+    det.state = 'idle';
+    det.offStartMs = null;
+    det.dipSumR = 0;
+    det.dipCnt = 0;
+    if (resetCounter) det.nextIdx = 1;
+  }
+
   function updateThresholds() {
     det.tOn  = det.mu0 + det.h * det.sigma0;
     det.tOff = det.mu0 + 0.7 * det.h * det.sigma0;
@@ -321,7 +345,7 @@
     setConnUI('wait', 'Σύνδεση...');
     rxLineBuf = '';
     bleServer = await device.gatt.connect();
-    await sleep(150); // Αποφυγή race condition στο Bluefy iOS
+    await sleep(150);
     const service = await bleServer.getPrimaryService(NUS_SERVICE);
     txChar = await service.getCharacteristic(NUS_TX);
     rxChar = await service.getCharacteristic(NUS_RX);
@@ -433,7 +457,7 @@
     }, 50);
   }
 
-  // ---------- Επεξεργασία & Ανιχνευτής Β3 ----------
+  // ---------- Επεξεργασία & Ανιχνευτής Β3 (με Hold-off λήξης) ----------
   function ingestSample(tMs, emg, r100, r200) {
     lastTMs = tMs; rateCount++;
     const rms = (rmsWinMs === 200) ? r200 : r100;
@@ -456,16 +480,47 @@
       }
     } else {
       if (det.state === 'idle') {
-        if (rms > det.tOn) { det.state = 'pending'; det.startMs = tMs; det.maxR = rms; det.sumR = rms; det.cnt = 1; }
+        if (rms > det.tOn) {
+          det.state = 'pending'; det.startMs = tMs;
+          det.maxR = rms; det.sumR = rms; det.cnt = 1;
+          det.offStartMs = null; det.dipSumR = 0; det.dipCnt = 0;
+        }
       } else if (det.state === 'pending') {
-        if (rms <= det.tOn) { det.state = 'idle'; }
-        else {
+        if (rms <= det.tOn) {
+          resetDetState(false);
+        } else {
           det.maxR = Math.max(det.maxR, rms); det.sumR += rms; det.cnt++;
-          if (tMs - det.startMs >= det.minDur) { det.state = 'active'; det.confMs = tMs; activeNow = true; triggerFeedback(); }
+          if (tMs - det.startMs >= det.minDur) {
+            det.state = 'active'; det.confMs = tMs; activeNow = true;
+            triggerFeedback();
+          }
         }
       } else if (det.state === 'active') {
-        if (rms < det.tOff) { closeEvent(tMs); }
-        else { det.maxR = Math.max(det.maxR, rms); det.sumR += rms; det.cnt++; activeNow = true; }
+        if (rms < det.tOff) {
+          if (det.minOffMs <= 0) {
+            closeEvent(tMs);
+          } else {
+            if (det.offStartMs === null) {
+              det.offStartMs = tMs;
+              det.dipSumR = 0; det.dipCnt = 0;
+            }
+            det.dipSumR += rms; det.dipCnt++;
+            if (tMs - det.offStartMs >= det.minOffMs) {
+              // Πραγματική λήξη στην αρχή της πτώσης (χωρίς +minOffMs bias)
+              closeEvent(det.offStartMs);
+            } else {
+              activeNow = true;
+            }
+          }
+        } else {
+          if (det.offStartMs !== null) {
+            // Ήταν παροδική βύθιση: ενσωμάτωση των δειγμάτων και συνέχεια της ίδιας σύσπασης
+            det.sumR += det.dipSumR; det.cnt += det.dipCnt;
+            det.offStartMs = null; det.dipSumR = 0; det.dipCnt = 0;
+          }
+          det.maxR = Math.max(det.maxR, rms); det.sumR += rms; det.cnt++;
+          activeNow = true;
+        }
       }
     }
 
@@ -495,7 +550,7 @@
       durationMs: dur, maxRmsUV: det.maxR, meanRmsUV: det.sumR / Math.max(1, det.cnt),
       confirmLatencyMs: Math.max(0, det.confMs - det.startMs)
     });
-    det.state = 'idle';
+    resetDetState(false);
     renderEvents();
   }
 
@@ -614,11 +669,12 @@
   // ---------- Εξαγωγή CSV (iOS Share Sheet + Fallback Modal) ----------
   let lastCsvText = '', lastCsvName = 'emg.csv';
   function buildCSV(s) {
+    const minOff = (s.minOffMs !== undefined) ? s.minOffMs : 0;
     const lines = [
       `# Date,${s.dateISO}`, `# SubjectCode,${s.subjectCode}`, `# Muscle,${s.muscle}`,
       `# Side,${s.side}`, `# Protocol,${(s.protocol || '').replace(/,/g, ';')}`,
       `# Duration_s,${s.durationSec.toFixed(2)}`, `# ActiveRMSWindow_ms,${s.rmsWinMs}`,
-      `# Calibration,mu0=${s.mu0.toFixed(3)},sigma0=${s.sigma0.toFixed(3)},h=${s.h.toFixed(2)},Ton=${s.tOn.toFixed(3)},Toff=${s.tOff.toFixed(3)},minDur_ms=${s.minDur}`,
+      `# Calibration,mu0=${s.mu0.toFixed(3)},sigma0=${s.sigma0.toFixed(3)},h=${s.h.toFixed(2)},Ton=${s.tOn.toFixed(3)},Toff=${s.tOff.toFixed(3)},minDur_ms=${s.minDur},minOff_ms=${minOff}`,
       `# Summary,contractions=${s.contractions.length},meanDur_ms=${s.meanDurMs.toFixed(1)}`
     ];
     for (const c of s.contractions) {
@@ -697,6 +753,7 @@
     if (!list.length) { $('historyList').innerHTML = '<div class="muted">Δεν υπάρχουν αποθηκευμένες συνεδρίες.</div>'; return; }
     $('historyList').innerHTML = '';
     for (const s of list) {
+      const minOff = (s.minOffMs !== undefined) ? s.minOffMs : 0;
       const div = document.createElement('div');
       div.className = 'list-item';
       div.innerHTML = `
@@ -704,7 +761,7 @@
           <strong>${s.subjectCode} • ${s.muscle} (${s.side})</strong>
           <span class="muted">${new Date(s.timestamp).toLocaleString('el-GR')}</span>
         </div>
-        <div class="mono muted" style="margin:3px 0">${s.protocol || '-'} | ${s.durationSec.toFixed(1)}s | Συσπάσεις: ${s.contractions.length} (Μέση: ${s.meanDurMs.toFixed(0)}ms)</div>
+        <div class="mono muted" style="margin:3px 0">${s.protocol || '-'} | ${s.durationSec.toFixed(1)}s | Συσπάσεις: ${s.contractions.length} (Μέση: ${s.meanDurMs.toFixed(0)}ms) | RMS ${s.rmsWinMs}ms</div>
         <div class="row" style="margin-top:6px">
           <button class="btn primary btn-csv">Εξαγωγή CSV</button>
           <button class="btn btn-view">Επισκόπηση</button>
@@ -712,7 +769,7 @@
         </div>
         <div class="detail" style="display:none;margin-top:6px">
           <canvas class="overview"></canvas>
-          <div class="mono muted" style="margin-top:4px">μ₀=${s.mu0.toFixed(1)} σ₀=${s.sigma0.toFixed(1)} h=${s.h} Ton=${s.tOn.toFixed(1)} Toff=${s.tOff.toFixed(1)} µV (${s.samples.length} δείγματα)</div>
+          <div class="mono muted" style="margin-top:4px">μ₀=${s.mu0.toFixed(1)} σ₀=${s.sigma0.toFixed(1)} h=${s.h} Ton=${s.tOn.toFixed(1)} Toff=${s.tOff.toFixed(1)} µV | minOn=${s.minDur}ms, holdOff=${minOff}ms (${s.samples.length} δείγματα)</div>
         </div>`;
       div.querySelector('.btn-csv').onclick = () => shareOrShowCSV(s);
       div.querySelector('.btn-view').onclick = () => {
@@ -729,17 +786,27 @@
   $('btnConnect').onclick = connectBLE;
   $('btnDemo').onclick = toggleDemo;
   $('btnStatus').onclick = () => sendCmd('s');
-  $('btnResetCnt').onclick = $('btnClearEv').onclick = () => { liveEvents = []; det.state = 'idle'; det.nextIdx = 1; renderEvents(); };
+  $('btnResetCnt').onclick = $('btnClearEv').onclick = () => { liveEvents = []; resetDetState(true); renderEvents(); };
 
   $('btnCalib').onclick = () => {
-    det.calibrating = true; det.calibStart = null; det.calibVals = []; det.state = 'idle';
+    det.calibrating = true; det.calibStart = null; det.calibVals = [];
+    resetDetState(false);
     $('calibProgWrap').style.display = 'block'; $('calibProgBar').style.width = '0%';
     $('calibTxt').style.color = 'var(--accent)';
     $('calibTxt').textContent = 'Χαλάρωσε εντελώς τον μυ (4 s)...';
   };
 
   $('hSlider').oninput = e => { det.h = parseFloat(e.target.value); $('hVal').textContent = det.h.toFixed(1); updateThresholds(); };
-  $('minDurIn').onchange = e => { det.minDur = Math.max(20, Math.min(200, parseInt(e.target.value, 10) || 50)); };
+  $('minDurIn').onchange = e => {
+    const v = parseInt(e.target.value, 10);
+    det.minDur = isNaN(v) ? 50 : Math.max(20, Math.min(300, v));
+    e.target.value = det.minDur;
+  };
+  $('minOffIn').onchange = e => {
+    const v = parseInt(e.target.value, 10);
+    det.minOffMs = isNaN(v) ? 300 : Math.max(0, Math.min(1000, v));
+    e.target.value = det.minOffMs;
+  };
 
   $('scaleSeg').onclick = e => {
     if (!e.target.dataset.v) return;
@@ -753,18 +820,19 @@
   };
   $('winSeg').onclick = e => {
     if (!e.target.dataset.v) return;
-    rmsWinMs = parseInt(e.target.dataset.v, 10); det.state = 'idle';
+    rmsWinMs = parseInt(e.target.dataset.v, 10);
+    resetDetState(false);
     [...$('winSeg').children].forEach(b => b.classList.toggle('active', b === e.target));
   };
 
   $('btnRec').onclick = async () => {
     if (!isRecording) {
-      recSamples = []; liveEvents = []; det.state = 'idle'; det.nextIdx = 1; recStartMs = null;
+      recSamples = []; liveEvents = []; resetDetState(true); recStartMs = null;
       isRecording = true; renderEvents();
       $('btnRec').className = 'btn danger'; $('btnRec').textContent = '■ Διακοπή (0.0s)';
     } else {
       isRecording = false;
-      if (det.state === 'active') closeEvent(lastTMs);
+      if (det.state === 'active') closeEvent(det.offStartMs !== null ? det.offStartMs : lastTMs);
       $('btnRec').className = 'btn primary'; $('btnRec').textContent = '● Έναρξη Καταγραφής';
       if (recSamples.length > 1) {
         const durSec = Math.max(0, (recSamples[recSamples.length - 1].tMs - recSamples[0].tMs) / 1000);
@@ -774,7 +842,8 @@
           subjectCode: ($('inSubject').value || 'S01').trim(), muscle: $('inMuscle').value,
           side: $('inSide').value, protocol: $('inProto').value.trim(), durationSec: durSec,
           rmsWinMs, mu0: det.mu0, sigma0: det.sigma0, h: det.h, tOn: det.tOn, tOff: det.tOff,
-          minDur: det.minDur, meanDurMs, contractions: [...liveEvents], samples: recSamples
+          minDur: det.minDur, minOffMs: det.minOffMs, meanDurMs,
+          contractions: [...liveEvents], samples: recSamples
         };
         await saveSessionDB(sess);
         recSamples = [];
